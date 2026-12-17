@@ -1,0 +1,19 @@
+name: vxlan-watchdog
+depends:
+  - network:
+      - addresses
+  - configuration: true
+container:
+  entrypoint: /usr/local/sbin/vxlan-watchdog
+  environment:
+    - PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  # tiny rootfs: binaries come read-only from the frr extension's rootfs
+  mounts:
+    - {source: /usr/local/lib/containers/frr/bin, destination: /bin, type: bind, options: [bind, ro]}
+    - {source: /usr/local/lib/containers/frr/sbin, destination: /sbin, type: bind, options: [bind, ro]}
+    - {source: /usr/local/lib/containers/frr/lib, destination: /lib, type: bind, options: [bind, ro]}
+    - {source: /usr/local/lib/containers/frr/usr, destination: /usr, type: bind, options: [bind, ro]}
+    - {source: /usr/local/lib/containers/frr/etc, destination: /etc, type: bind, options: [bind, ro]}
+    # zebra's vty socket (read-only check of the L3VNI state)
+    - {source: /run/frr, destination: /var/run/frr, type: bind, options: [bind, rw]}
+restart: always

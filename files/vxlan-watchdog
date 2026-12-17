@@ -1,0 +1,160 @@
+#!/bin/bash
+# vxlan-watchdog: detect a Linux VXLAN TX stall on an L3VNI and bounce the vxlan device.
+# Config (ExtensionServiceConfig 'vxlan-watchdog', mounted at /config/vxlan-watchdog.conf):
+#   VXLAN_DEV=vxinet VRF=inet TARGETS="<addr in VRF behind remote VTEP> ..."
+#   (underlay probes use the kernel source; FRR sets src=<VTEP> on BGP routes) INTERVAL=2 FAILS=3 HOLDDOWN=30
+# A bounce happens only when, for FAILS consecutive rounds, every target is unreachable
+# through the VRF while (a) the VRF has a route to it, (b) the remote VTEP that route points
+# at answers in the underlay, and (c) the vxlan device's TX counter is still increasing
+# (we are sending, nothing comes back). Loss of the route or of the underlay is not a stall.
+CONF=${CONF:-/config/vxlan-watchdog.conf}
+VXLAN_DEV=vxinet; VRF=inet; TARGETS=""; LOCAL_VTEP=""; INTERVAL=2; FAILS=3; HOLDDOWN=30
+# Stale-route flush (off by default): when FRR has been down (no Established BGP session) for
+# FLUSH_AFTER seconds, remove what zebra left in the kernel: proto bgp routes in every table,
+# zebra nexthop objects and extern_learn FDB entries on VXLAN devices. Keep FLUSH_AFTER below
+# the peers' graceful-restart restart-time so the host drops its routes before they drop ours.
+FLUSH_AFTER=0
+[ -r "$CONF" ] && . "$CONF"
+log() { echo "vxlan-watchdog: $(date -u +%FT%TZ) $*"; }
+# Remedy:
+#  1. bounce the vxlan device: what cleared the kernel TX stall seen in the fabric replay;
+#  2. a bounce flushes the kernel's remote VTEP FDB entries while zebra still believes they are
+#     installed (an SVI bounce does not reliably make zebra reprogram them either), so compare
+#     zebra's RMAC table with the kernel FDB and, if entries are missing, hard-reset the EVPN
+#     sessions ('clear bgp l2vpn evpn *'): zebra relearns and reinstalls every RMAC/next hop.
+fdb_missing() {
+  local miss=0 rmac vtep
+  while read -r rmac vtep; do
+    bridge fdb show dev "$VXLAN_DEV" 2>/dev/null | grep -q "^$rmac dst $vtep " || miss=$((miss+1))
+  done <<EOT
+$(vtysh -c "show evpn rmac vni all" 2>/dev/null | awk '$1 ~ /^([0-9a-f][0-9a-f]:){5}[0-9a-f][0-9a-f]$/ {print $1, $2}')
+EOT
+  echo $miss
+}
+bounce() {
+  ip link set "$VXLAN_DEV" down; sleep 0.5; ip link set "$VXLAN_DEV" up
+  sleep 2
+  local m; m=$(fdb_missing)
+  if [ "$m" -gt 0 ]; then
+    log "bounced $VXLAN_DEV; $m RMAC FDB entries missing in the kernel -> clear bgp l2vpn evpn *"
+    vtysh -c "clear bgp l2vpn evpn *" >/dev/null 2>&1
+  else
+    log "bounced $VXLAN_DEV; kernel FDB consistent with zebra"
+  fi
+}
+# FRR counts as up when bgpd answers and at least one session (any VRF/AFI) is Established.
+frr_up() {
+  vtysh -c "show bgp vrf all summary json" 2>/dev/null | grep -q '"state":"Established"'
+}
+# Delete routes one by one: a bulk 'ip route flush proto bgp' fails (EINVAL) on nhid routes.
+# Zebra nexthop objects are matched by number (RTPROT_ZEBRA=11; iproute2 rejects the name).
+# The VXLAN FDB entries zebra installed (extern_learn) cannot be deleted one by one, so the
+# VXLAN devices are bounced, which empties their FDB; FRR is down at this point anyway.
+del_routes() {
+  local f=$1 l w1 pfx tbl n=0
+  while read -r l; do
+    set -- $l; w1=$1
+    case "$w1" in unreachable|blackhole|prohibit|throw) pfx="$1 $2";; *) pfx=$1;; esac
+    tbl=main; while [ $# -gt 0 ]; do [ "$1" = table ] && tbl=$2; shift; done
+    ip $f route del $pfx table $tbl proto bgp 2>/dev/null && n=$((n+1))
+  done <<EOT
+$(ip $f route show table all proto bgp 2>/dev/null | grep -v '^[[:space:]]')
+EOT
+  echo $n
+}
+flush_stale() {
+  local n4 n6 nh vx="" dev left
+  nh=$(ip nexthop show proto 11 2>/dev/null | wc -l)
+  n4=$(del_routes -4); n6=$(del_routes -6)
+  ip nexthop flush proto 11 >/dev/null 2>&1
+  for dev in $(ip -o link show type vxlan 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1); do
+    if ip link show "$dev" | grep -q 'state UP\|,UP'; then
+      ip link set "$dev" down; ip link set "$dev" up; vx="$vx $dev"
+    fi
+  done
+  left=$(( $(ip -4 route show table all proto bgp 2>/dev/null | wc -l) + $(ip -6 route show table all proto bgp 2>/dev/null | wc -l) ))
+  log "FLUSH: FRR down ${FLUSH_AFTER}s+: deleted $n4 v4 + $n6 v6 proto-bgp routes, $nh zebra nexthops; bounced vxlan:${vx:- none}; proto-bgp routes left: $left"
+}
+frr_down_since=""; flushed=0
+check_frr() {
+  [ "${FLUSH_AFTER:-0}" -gt 0 ] || return 0
+  if frr_up; then
+    [ -n "$frr_down_since" ] && log "FRR back after $((now-frr_down_since))s (flushed=$flushed)"
+    frr_down_since=""; flushed=0; return 0
+  fi
+  if [ -z "$frr_down_since" ]; then frr_down_since=$now; log "FRR down: no Established BGP session; flush in ${FLUSH_AFTER}s unless it recovers"; fi
+  if [ $flushed = 0 ] && [ $((now-frr_down_since)) -ge "$FLUSH_AFTER" ]; then flush_stale; flushed=1; fi
+}
+txp() { cat /sys/class/net/$VXLAN_DEV/statistics/tx_packets 2>/dev/null || echo 0; }
+log "start dev=$VXLAN_DEV vrf=$VRF targets='$TARGETS' local=$LOCAL_VTEP interval=${INTERVAL}s fails=$FAILS holddown=${HOLDDOWN}s flush_after=${FLUSH_AFTER}s"
+bad=0; last_bounce=0; state=init; beat=0; bounces=0
+while :; do
+  now=$(cut -d. -f1 /proc/uptime)
+  check_frr
+  if [ -z "$TARGETS" ] || [ ! -e /sys/class/net/$VXLAN_DEV ]; then
+    [ "$state" != idle ] && log "idle: no targets or no $VXLAN_DEV"; state=idle; sleep "$INTERVAL"; continue
+  fi
+  # zebra-side check: kernel vxlan enslaved to a bridge but zebra has the L3VNI Down
+  if [ -e /sys/class/net/$VXLAN_DEV/master ] && [ -S /var/run/frr/zebra.vty ]; then
+    zs=$(vtysh -c "show vrf vni" 2>/dev/null | awk -v d="$VXLAN_DEV" '$3==d{print $5}')
+    if [ "$zs" = Down ]; then
+      zdown=$((${zdown:-0}+1))
+      if [ $zdown -ge "$FAILS" ] && [ $((now-last_bounce)) -ge "$HOLDDOWN" ]; then
+        bounces=$((bounces+1)); log "BOUNCE #$bounces: zebra has L3VNI on $VXLAN_DEV Down while the kernel device is enslaved"
+        bounce; last_bounce=$now; zdown=0
+      fi
+    else zdown=0; fi
+  fi
+  # zebra/kernel divergence: zebra lists remote RMACs whose vxlan FDB entries are missing in the
+  # kernel (e.g. after someone bounced the vxlan device). TX then does not move, so the stall
+  # signature below never fires; repair it here (FAILS consecutive rounds, holddown applies).
+  if [ -S /var/run/frr/zebra.vty ]; then
+    m=$(fdb_missing)
+    if [ "$m" -gt 0 ]; then
+      fdbbad=$((${fdbbad:-0}+1))
+      [ $fdbbad = 1 ] && log "zebra/kernel FDB divergence: $m RMAC FDB entries missing"
+      if [ $fdbbad -ge "$FAILS" ] && [ $((now-last_bounce)) -ge "$HOLDDOWN" ]; then
+        bounces=$((bounces+1)); log "REPAIR #$bounces: $m FDB entries still missing -> clear bgp l2vpn evpn *"
+        vtysh -c "clear bgp l2vpn evpn *" >/dev/null 2>&1; last_bounce=$now; fdbbad=0
+      fi
+    else fdbbad=0; fi
+  fi
+  tx0=$(txp); ok=0; reason=""; vteps=""
+  for t in $TARGETS; do
+    r=$(ip -4 route get vrf "$VRF" "$t" 2>/dev/null | head -1)
+    case "$r" in *" via "*) ;; *) reason="${reason}no-route:$t "; continue;; esac
+    vtep=$(echo "$r" | sed -n 's/.* via \([0-9.]*\) .*/\1/p')
+    if ping -c1 -W1 -I "$VRF" "$t" >/dev/null 2>&1; then ok=1; break; fi
+    vteps="$vteps $vtep"
+  done
+  tx1=$(txp)
+  if [ $ok = 1 ]; then
+    [ "$state" != ok ] && log "ok: overlay reachable (was $state)"; state=ok; bad=0
+  elif [ -z "$vteps" ]; then
+    [ "$state" != noroute ] && log "not a stall: $reason"; state=noroute; bad=0
+  else
+    ul=0
+    for v in $vteps; do
+      if ping -c1 -W1 "$v" >/dev/null 2>&1; then ul=1; break; fi
+    done
+    if [ $ul = 0 ]; then
+      [ "$state" != underlay ] && log "not a stall: remote VTEP(s)$vteps unreachable in the underlay"; state=underlay; bad=0
+    elif [ "$tx1" -le "$tx0" ]; then
+      [ "$state" != notx ] && log "overlay probe failed but $VXLAN_DEV TX did not move ($tx0); not counting"; state=notx
+    else
+      bad=$((bad+1)); state=stall
+      log "suspect stall $bad/$FAILS: targets unreachable via $VRF, underlay to$vteps ok, $VXLAN_DEV tx $tx0->$tx1"
+      if [ $bad -ge "$FAILS" ]; then
+        if [ $((now-last_bounce)) -ge "$HOLDDOWN" ]; then
+          bounces=$((bounces+1))
+          log "BOUNCE #$bounces: ip link set $VXLAN_DEV down/up"
+          bounce; last_bounce=$now; bad=0
+        else
+          log "in holddown ($((now-last_bounce))s < ${HOLDDOWN}s), not bouncing"
+        fi
+      fi
+    fi
+  fi
+  beat=$((beat+1)); [ $((beat % 30)) = 0 ] && log "heartbeat state=$state bounces=$bounces tx=$(txp)"
+  sleep "$INTERVAL"
+done

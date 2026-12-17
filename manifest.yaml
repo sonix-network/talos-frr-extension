@@ -1,0 +1,11 @@
+version: v1alpha1
+metadata:
+  name: frr
+  version: 10.7.1
+  author: sonix-network
+  description: |
+    FRR 10.7.1 routing suite (watchfrr, zebra, bgpd, bfdd, staticd) as an extension service,
+    rootfs copied from quay.io/frrouting/frr:10.7.1. Also ships a vxlan-watchdog service.
+  compatibility:
+    talos:
+      version: ">= v1.15.0-beta.1"

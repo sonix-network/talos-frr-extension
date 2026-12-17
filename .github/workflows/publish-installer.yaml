@@ -1,0 +1,42 @@
+# Publishes a Talos installer image that was built (and signed) outside CI and
+# attached to a GitHub release as an OCI tarball. The signing keys never enter CI.
+name: publish-installer
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag holding the installer tarball
+        required: true
+      asset:
+        description: Asset file name (OCI image tarball)
+        required: true
+      tag:
+        description: Image tag to publish
+        required: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ inputs.release }}
+          ASSET: ${{ inputs.asset }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          case "$ASSET$TAG" in *[!A-Za-z0-9._-]*) echo "bad input"; exit 1;; esac
+          gh release download "$RELEASE" -R "$REPO" -p "$ASSET" -p "$ASSET.sha256"
+          sha256sum -c "$ASSET.sha256"
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.2
+          echo "$GH_TOKEN" | ~/go/bin/crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+          ~/go/bin/crane push "$ASSET" "ghcr.io/$OWNER/talos-installer-frr:$TAG"
+          ~/go/bin/crane mutate "ghcr.io/$OWNER/talos-installer-frr:$TAG" \
+            --label "org.opencontainers.image.source=https://github.com/$REPO" \
+            --label "org.opencontainers.image.description=TEST ONLY: Talos installer with the FRR extension, signed with a test Secure Boot key" \
+            -t "ghcr.io/$OWNER/talos-installer-frr:$TAG"
+          ~/go/bin/crane digest "ghcr.io/$OWNER/talos-installer-frr:$TAG"

@@ -1,0 +1,30 @@
+name: frr
+depends:
+  - network:
+      - addresses
+  - configuration: true
+container:
+  entrypoint: /usr/local/sbin/frr-start
+  environment:
+    - PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  # All mount sources live on /run (tmpfs): when 'network' is ready /var (EPHEMERAL)
+  # may not be mounted yet, and a failed mkdir under /var leaves the service Failed.
+  # /run/frr holds the vty sockets, so a debug pod can reach them via hostPath.
+  mounts:
+    - source: /run/frr
+      destination: /var/run/frr
+      type: bind
+      options: [bind, rw]
+    - source: /run/frr-lib
+      destination: /var/lib/frr
+      type: bind
+      options: [bind, rw]
+    - source: /run/frr-tmp
+      destination: /var/tmp/frr
+      type: bind
+      options: [bind, rw]
+    - source: /run/frr-tmp
+      destination: /tmp
+      type: bind
+      options: [bind, rw]
+restart: always

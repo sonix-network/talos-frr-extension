@@ -1,0 +1,37 @@
+#!/bin/bash
+# Entrypoint of the Talos 'frr' extension service: watchfrr in the foreground.
+# Config arrives via ExtensionServiceConfig 'frr' as bind mounts:
+#   /etc/frr/frr.conf, /etc/frr/daemons, /etc/frr/vtysh.conf
+
+echo "frr-start: $(date -u +%FT%TZ) starting"
+for d in /var/run/frr /var/lib/frr /var/tmp/frr /tmp; do
+  chown frr:frr "$d" 2>/dev/null; chmod 0755 "$d"
+done
+chmod 1777 /tmp
+# new PID namespace on every start: stale pid files could match unrelated pids
+rm -f /var/run/frr/*.pid /var/run/frr/*.vty /var/run/frr/watchfrr.started
+if [ ! -s /etc/frr/frr.conf ]; then echo "frr-start: /etc/frr/frr.conf missing"; exit 1; fi
+# config check first; a broken config is logged loudly but we still start so
+# watchfrr/zebra keep whatever parses (vtysh -b skips bad lines)
+if ! /usr/bin/vtysh -C -f /etc/frr/frr.conf >/tmp/frr-config-check.txt 2>&1; then
+  echo "frr-start: WARNING frr.conf failed 'vtysh -C':"; cat /tmp/frr-config-check.txt
+  if [ "${FRR_STRICT_CONFIG:-0}" = 1 ]; then echo "frr-start: strict mode, refusing to start"; sleep 5; exit 1; fi
+fi
+# optional nftables ruleset (ExtensionServiceConfig file /etc/frr/nftables.conf), e.g. to
+# restrict a VM-VTEP link to VXLAN/BGP/BFD. The ruleset must manage its own table only.
+if [ -s /etc/frr/nftables.conf ]; then
+  if nft -f /etc/frr/nftables.conf; then echo "frr-start: loaded /etc/frr/nftables.conf"
+  else echo "frr-start: WARNING nftables.conf failed to load"; fi
+fi
+. /usr/lib/frr/frrcommon.sh
+# Zebra does not re-evaluate an L3VNI whose vxlan device is enslaved to the SVI bridge after
+# zebra started (state stays Down, SVI None). Talos may create/enslave links after 'network'
+# is ready, so wait for them. WAIT_VXLAN_MASTER (daemons file) = vxlan devices to wait for.
+[ -r /etc/frr/daemons ] && . /etc/frr/daemons
+for vx in ${WAIT_VXLAN_MASTER:-}; do
+  for i in $(seq 1 ${WAIT_VXLAN_TIMEOUT:-60}); do [ -e /sys/class/net/$vx/master ] && break; sleep 1; done
+  if [ -e /sys/class/net/$vx/master ]; then echo "frr-start: $vx enslaved to $(basename $(readlink /sys/class/net/$vx/master)) after ${i}s"
+  else echo "frr-start: WARNING $vx has no master after ${i}s, starting anyway"; fi
+done
+echo "frr-start: daemons: $(daemon_list)"
+exec /usr/lib/frr/watchfrr $(daemon_list)

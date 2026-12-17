@@ -33,6 +33,16 @@ Configure it with an `ExtensionServiceConfig` named `frr` that mounts:
 All mount sources live under `/run`: the `network` dependency can be ready
 before `/var` is mounted.
 
+Host settings FRR needs from the machine config:
+
+- No other BGP speaker on the host (Talos `BGPInstanceConfig`): it holds TCP 179 and the BFD ports.
+- `net.ipv6.conf.<link>.accept_ra_defrtr: "0"` (and `default`) on the BGP unnumbered links.
+  Unnumbered peers send router advertisements; with `accept_ra=2` the kernel installs RA
+  default routes, which zebra treats as kernel routes that outrank BGP, and IPv6 sticks to one
+  default router, possibly the wrong link.
+- Any Talos-owned route for a prefix that BGP also carries (e.g. a static fallback default)
+  likewise outranks the BGP route in zebra.
+
 ### `vxlan-watchdog`
 
 Detects a stalled VXLAN transmit path on an L3VNI and repairs it (device

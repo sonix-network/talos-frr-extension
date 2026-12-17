@@ -11,19 +11,22 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: v
-        run: echo "frr=$(sed -n 's/^  version: //p' manifest.yaml)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+        run: |
+          echo "frr=$(sed -n 's/^  version: //p' manifest.yaml)" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: Containerfile
           push: true
+          provenance: false
           tags: |
             ghcr.io/${{ github.repository_owner }}/talos-frr-extension:${{ steps.v.outputs.frr }}
             ghcr.io/${{ github.repository_owner }}/talos-frr-extension:${{ steps.v.outputs.frr }}-${{ github.sha }}
@@ -31,3 +34,5 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=FRRouting as a Talos Linux system extension
             org.opencontainers.image.licenses=MIT AND GPL-2.0-or-later
+      - name: Digest
+        run: echo "ghcr.io/${{ github.repository_owner }}/talos-frr-extension@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

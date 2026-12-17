@@ -1,19 +1,15 @@
 #!/bin/bash
 # vxlan-watchdog: detect a Linux VXLAN TX stall on an L3VNI and bounce the vxlan device.
-# Config (ExtensionServiceConfig 'vxlan-watchdog', mounted at /config/vxlan-watchdog.conf):
+# Runs as a child of frr-start when /etc/frr/vxlan-watchdog.conf (ExtensionServiceConfig 'frr')
+# sets TARGETS. Config (shell variables):
 #   VXLAN_DEV=vxinet VRF=inet TARGETS="<addr in VRF behind remote VTEP> ..."
 #   (underlay probes use the kernel source; FRR sets src=<VTEP> on BGP routes) INTERVAL=2 FAILS=3 HOLDDOWN=30
 # A bounce happens only when, for FAILS consecutive rounds, every target is unreachable
 # through the VRF while (a) the VRF has a route to it, (b) the remote VTEP that route points
 # at answers in the underlay, and (c) the vxlan device's TX counter is still increasing
 # (we are sending, nothing comes back). Loss of the route or of the underlay is not a stall.
-CONF=${CONF:-/config/vxlan-watchdog.conf}
+CONF=${CONF:-/etc/frr/vxlan-watchdog.conf}
 VXLAN_DEV=vxinet; VRF=inet; TARGETS=""; LOCAL_VTEP=""; INTERVAL=2; FAILS=3; HOLDDOWN=30
-# Stale-route flush (off by default): when FRR has been down (no Established BGP session) for
-# FLUSH_AFTER seconds, remove what zebra left in the kernel: proto bgp routes in every table,
-# zebra nexthop objects and extern_learn FDB entries on VXLAN devices. Keep FLUSH_AFTER below
-# the peers' graceful-restart restart-time so the host drops its routes before they drop ours.
-FLUSH_AFTER=0
 [ -r "$CONF" ] && . "$CONF"
 log() { echo "vxlan-watchdog: $(date -u +%FT%TZ) $*"; }
 # Remedy:
@@ -42,55 +38,11 @@ bounce() {
     log "bounced $VXLAN_DEV; kernel FDB consistent with zebra"
   fi
 }
-# FRR counts as up when bgpd answers and at least one session (any VRF/AFI) is Established.
-frr_up() {
-  vtysh -c "show bgp vrf all summary json" 2>/dev/null | grep -q '"state":"Established"'
-}
-# Delete routes one by one: a bulk 'ip route flush proto bgp' fails (EINVAL) on nhid routes.
-# Zebra nexthop objects are matched by number (RTPROT_ZEBRA=11; iproute2 rejects the name).
-# The VXLAN FDB entries zebra installed (extern_learn) cannot be deleted one by one, so the
-# VXLAN devices are bounced, which empties their FDB; FRR is down at this point anyway.
-del_routes() {
-  local f=$1 l w1 pfx tbl n=0
-  while read -r l; do
-    set -- $l; w1=$1
-    case "$w1" in unreachable|blackhole|prohibit|throw) pfx="$1 $2";; *) pfx=$1;; esac
-    tbl=main; while [ $# -gt 0 ]; do [ "$1" = table ] && tbl=$2; shift; done
-    ip $f route del $pfx table $tbl proto bgp 2>/dev/null && n=$((n+1))
-  done <<EOT
-$(ip $f route show table all proto bgp 2>/dev/null | grep -v '^[[:space:]]')
-EOT
-  echo $n
-}
-flush_stale() {
-  local n4 n6 nh vx="" dev left
-  nh=$(ip nexthop show proto 11 2>/dev/null | wc -l)
-  n4=$(del_routes -4); n6=$(del_routes -6)
-  ip nexthop flush proto 11 >/dev/null 2>&1
-  for dev in $(ip -o link show type vxlan 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1); do
-    if ip link show "$dev" | grep -q 'state UP\|,UP'; then
-      ip link set "$dev" down; ip link set "$dev" up; vx="$vx $dev"
-    fi
-  done
-  left=$(( $(ip -4 route show table all proto bgp 2>/dev/null | wc -l) + $(ip -6 route show table all proto bgp 2>/dev/null | wc -l) ))
-  log "FLUSH: FRR down ${FLUSH_AFTER}s+: deleted $n4 v4 + $n6 v6 proto-bgp routes, $nh zebra nexthops; bounced vxlan:${vx:- none}; proto-bgp routes left: $left"
-}
-frr_down_since=""; flushed=0
-check_frr() {
-  [ "${FLUSH_AFTER:-0}" -gt 0 ] || return 0
-  if frr_up; then
-    [ -n "$frr_down_since" ] && log "FRR back after $((now-frr_down_since))s (flushed=$flushed)"
-    frr_down_since=""; flushed=0; return 0
-  fi
-  if [ -z "$frr_down_since" ]; then frr_down_since=$now; log "FRR down: no Established BGP session; flush in ${FLUSH_AFTER}s unless it recovers"; fi
-  if [ $flushed = 0 ] && [ $((now-frr_down_since)) -ge "$FLUSH_AFTER" ]; then flush_stale; flushed=1; fi
-}
 txp() { cat /sys/class/net/$VXLAN_DEV/statistics/tx_packets 2>/dev/null || echo 0; }
-log "start dev=$VXLAN_DEV vrf=$VRF targets='$TARGETS' local=$LOCAL_VTEP interval=${INTERVAL}s fails=$FAILS holddown=${HOLDDOWN}s flush_after=${FLUSH_AFTER}s"
+log "start dev=$VXLAN_DEV vrf=$VRF targets='$TARGETS' local=$LOCAL_VTEP interval=${INTERVAL}s fails=$FAILS holddown=${HOLDDOWN}s"
 bad=0; last_bounce=0; state=init; beat=0; bounces=0
 while :; do
   now=$(cut -d. -f1 /proc/uptime)
-  check_frr
   if [ -z "$TARGETS" ] || [ ! -e /sys/class/net/$VXLAN_DEV ]; then
     [ "$state" != idle ] && log "idle: no targets or no $VXLAN_DEV"; state=idle; sleep "$INTERVAL"; continue
   fi

@@ -84,7 +84,11 @@ stop_all() {
   log "got $sig: stopping"
   [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
   kill -TERM "$wf_pid" 2>/dev/null; wait "$wf_pid" 2>/dev/null
-  # SIGINT to every daemon. zebra with -r leaves its routes in the kernel, so the next start
+  # bgpd first: watchfrr.sh's all_stop stops every daemon in parallel, and when bfdd wins the
+  # race the peers see BFD go down and hard-reset the sessions (Cease/BFD Down, RFC 8538 Hard
+  # Reset), which skips graceful restart on the switches: they flush this node's routes at once.
+  /usr/lib/frr/watchfrr.sh stop bgpd >/dev/null 2>&1
+  # Then SIGINT to the rest. zebra with -r leaves its routes in the kernel, so the next start
   # (or a reboot) reconciles them; without -r zebra withdraws them on exit.
   /usr/lib/frr/watchfrr.sh stop all >/dev/null 2>&1
   log "stopped"
@@ -110,7 +114,7 @@ if [ -s /etc/frr/vxlan-watchdog.conf ] && grep -q '^[[:space:]]*TARGETS=["'"'"']
   log "vxlan-watchdog started (pid $wd_pid)"
 fi
 
-state=starting; wf_bad=0; started=$(uptime_s)
+state=starting; wf_bad=0; since=$(uptime_s)   # since: when the current health state began
 while :; do
   sleep "$HEALTH_INTERVAL" & wait $!
   if ! kill -0 "$wf_pid" 2>/dev/null; then
@@ -138,10 +142,12 @@ while :; do
   now=$(uptime_s)
   if healthy; then
     echo "$now" > "$LC/last_healthy.tmp" && mv "$LC/last_healthy.tmp" "$LC/last_healthy"
-    [ "$state" != healthy ] && log "healthy after $((now-started))s (was $state)"
+    if [ "$state" != healthy ]; then log "healthy after $((now-since))s (was $state)"; since=$now; fi
     state=healthy
   else
-    [ "$state" != "$why" ] && log "not healthy: $why"
+    if [ "$state" != "$why" ]; then
+      log "not healthy: $why"; [ "$state" = healthy ] && since=$now
+    fi
     state=$why
     # Budget spent while zebra is down (e.g. watchfrr backing off a crashing zebra): nobody
     # would remove the stale routes. Exit; Talos restarts the service and the new zebra starts

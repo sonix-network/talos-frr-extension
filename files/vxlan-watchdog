@@ -10,6 +10,8 @@
 # (we are sending, nothing comes back). Loss of the route or of the underlay is not a stall.
 CONF=${CONF:-/etc/frr/vxlan-watchdog.conf}
 VXLAN_DEV=vxinet; VRF=inet; TARGETS=""; LOCAL_VTEP=""; INTERVAL=2; FAILS=3; HOLDDOWN=30
+# UNDERLAY_VRF: VRF that holds the underlay (remote VTEP reachability probes), empty = main table
+UNDERLAY_VRF=""
 [ -r "$CONF" ] && . "$CONF"
 log() { echo "vxlan-watchdog: $(date -u +%FT%TZ) $*"; }
 # Remedy:
@@ -18,12 +20,17 @@ log() { echo "vxlan-watchdog: $(date -u +%FT%TZ) $*"; }
 #     installed (an SVI bounce does not reliably make zebra reprogram them either), so compare
 #     zebra's RMAC table with the kernel FDB and, if entries are missing, hard-reset the EVPN
 #     sessions ('clear bgp l2vpn evpn *'): zebra relearns and reinstalls every RMAC/next hop.
+# Only the RMACs of VXLAN_DEV's own VNI: with several L3VNIs (e.g. a second one on another vxlan
+# device) "show evpn rmac vni all" lists RMACs whose FDB entries live on the other device, which
+# would count as missing forever and trigger an EVPN clear every HOLDDOWN seconds.
 fdb_missing() {
-  local miss=0 rmac vtep
+  local miss=0 rmac vtep vni
+  vni=$(ip -d link show "$VXLAN_DEV" 2>/dev/null | sed -n 's/.* vxlan id \([0-9]*\).*/\1/p' | head -1)
+  [ -n "$vni" ] || { echo 0; return; }
   while read -r rmac vtep; do
     bridge fdb show dev "$VXLAN_DEV" 2>/dev/null | grep -q "^$rmac dst $vtep " || miss=$((miss+1))
   done <<EOT
-$(vtysh -c "show evpn rmac vni all" 2>/dev/null | awk '$1 ~ /^([0-9a-f][0-9a-f]:){5}[0-9a-f][0-9a-f]$/ {print $1, $2}')
+$(vtysh -c "show evpn rmac vni $vni" 2>/dev/null | awk '$1 ~ /^([0-9a-f][0-9a-f]:){5}[0-9a-f][0-9a-f]$/ {print $1, $2}')
 EOT
   echo $miss
 }
@@ -87,7 +94,7 @@ while :; do
   else
     ul=0
     for v in $vteps; do
-      if ping -c1 -W1 "$v" >/dev/null 2>&1; then ul=1; break; fi
+      if ping -c1 -W1 ${UNDERLAY_VRF:+-I $UNDERLAY_VRF} "$v" >/dev/null 2>&1; then ul=1; break; fi
     done
     if [ $ul = 0 ]; then
       [ "$state" != underlay ] && log "not a stall: remote VTEP(s)$vteps unreachable in the underlay"; state=underlay; bad=0

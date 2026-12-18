@@ -1,37 +1,162 @@
 #!/bin/bash
-# Entrypoint of the Talos 'frr' extension service: watchfrr in the foreground.
+# Entrypoint of the Talos 'frr' extension service: FRR's lifecycle supervisor (PID 1).
+#
+# Layers:
+#   Talos (restart: always)        restarts this container whenever frr-start exits
+#   frr-start (this script)        runs watchfrr as a child, checks FRR health, keeps the
+#                                  route-retention budget, runs the optional vxlan-watchdog
+#   watchfrr                       restarts dead or hung daemons
+#   zebra/bgpd/bfdd/...            routing
+#
 # Config arrives via ExtensionServiceConfig 'frr' as bind mounts:
 #   /etc/frr/frr.conf, /etc/frr/daemons, /etc/frr/vtysh.conf
+#   optional /etc/frr/nftables.conf, /etc/frr/vxlan-watchdog.conf
+#
+# Route retention: with zebra_options containing '-K <K> -r', routes stay in the kernel
+# across a zebra crash or a container restart, and the next zebra adopts them and removes what
+# was not re-learnt after its -K time. frr-start makes K a budget for the whole outage, not per
+# start: zebra is started with -K max(0, K - (now - last healthy)), so a crash loop cannot keep
+# stale routes alive for longer than K. State lives in /var/run/frr/lifecycle (host /run, tmpfs:
+# kept across service restarts, cleared by a reboot).
 
-echo "frr-start: $(date -u +%FT%TZ) starting"
+LC=/var/run/frr/lifecycle
+set -o pipefail
+HEALTH_INTERVAL=5          # seconds between health checks
+WATCHFRR_FAILS=6           # consecutive failed 'show watchfrr' before giving up (container restart)
+log() { echo "frr-start: $(date -u +%FT%TZ) $*"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }   # monotonic across NTP steps; /run is cleared on reboot anyway
+
+log "starting (pid $$)"
 for d in /var/run/frr /var/lib/frr /var/tmp/frr /tmp; do
   chown frr:frr "$d" 2>/dev/null; chmod 0755 "$d"
 done
 chmod 1777 /tmp
 # new PID namespace on every start: stale pid files could match unrelated pids
 rm -f /var/run/frr/*.pid /var/run/frr/*.vty /var/run/frr/watchfrr.started
-if [ ! -s /etc/frr/frr.conf ]; then echo "frr-start: /etc/frr/frr.conf missing"; exit 1; fi
+mkdir -p "$LC"
+if [ ! -s /etc/frr/frr.conf ]; then log "/etc/frr/frr.conf missing"; sleep 5; exit 1; fi
+[ -r /etc/frr/daemons ] && . /etc/frr/daemons
 # config check first; a broken config is logged loudly but we still start so
-# watchfrr/zebra keep whatever parses (vtysh -b skips bad lines)
+# watchfrr/zebra keep whatever parses (vtysh -b skips bad lines), unless strict
 if ! /usr/bin/vtysh -C -f /etc/frr/frr.conf >/tmp/frr-config-check.txt 2>&1; then
-  echo "frr-start: WARNING frr.conf failed 'vtysh -C':"; cat /tmp/frr-config-check.txt
-  if [ "${FRR_STRICT_CONFIG:-0}" = 1 ]; then echo "frr-start: strict mode, refusing to start"; sleep 5; exit 1; fi
+  log "WARNING frr.conf failed 'vtysh -C':"; cat /tmp/frr-config-check.txt
+  if [ "${FRR_STRICT_CONFIG:-0}" = 1 ]; then log "strict mode, refusing to start"; sleep 5; exit 1; fi
 fi
-# optional nftables ruleset (ExtensionServiceConfig file /etc/frr/nftables.conf), e.g. to
-# restrict a VM-VTEP link to VXLAN/BGP/BFD. The ruleset must manage its own table only.
+# optional nftables ruleset, e.g. to restrict a VM-VTEP link to VXLAN/BGP/BFD.
+# The ruleset must manage its own table only.
 if [ -s /etc/frr/nftables.conf ]; then
-  if nft -f /etc/frr/nftables.conf; then echo "frr-start: loaded /etc/frr/nftables.conf"
-  else echo "frr-start: WARNING nftables.conf failed to load"; fi
+  if nft -f /etc/frr/nftables.conf; then log "loaded /etc/frr/nftables.conf"
+  else log "WARNING nftables.conf failed to load"; fi
 fi
 . /usr/lib/frr/frrcommon.sh
 # Zebra does not re-evaluate an L3VNI whose vxlan device is enslaved to the SVI bridge after
 # zebra started (state stays Down, SVI None). Talos may create/enslave links after 'network'
 # is ready, so wait for them. WAIT_VXLAN_MASTER (daemons file) = vxlan devices to wait for.
-[ -r /etc/frr/daemons ] && . /etc/frr/daemons
 for vx in ${WAIT_VXLAN_MASTER:-}; do
   for i in $(seq 1 ${WAIT_VXLAN_TIMEOUT:-60}); do [ -e /sys/class/net/$vx/master ] && break; sleep 1; done
-  if [ -e /sys/class/net/$vx/master ]; then echo "frr-start: $vx enslaved to $(basename $(readlink /sys/class/net/$vx/master)) after ${i}s"
-  else echo "frr-start: WARNING $vx has no master after ${i}s, starting anyway"; fi
+  if [ -e /sys/class/net/$vx/master ]; then log "$vx enslaved to $(basename $(readlink /sys/class/net/$vx/master)) after ${i}s"
+  else log "WARNING $vx has no master after ${i}s, starting anyway"; fi
 done
-echo "frr-start: daemons: $(daemon_list)"
-exec /usr/lib/frr/watchfrr $(daemon_list)
+
+# Every zebra start, including watchfrr's restarts, goes through frr-zebra-wrap, which
+# rewrites -K to the remaining budget (frrcommon.sh runs "$zebra_wrap $bin ...").
+export zebra_wrap=/usr/local/sbin/frr-zebra-wrap FRR_LIFECYCLE_DIR=$LC
+if [ -f "$LC/last_healthy" ]; then
+  log "previous run was last healthy at uptime $(cat $LC/last_healthy)s (now $(uptime_s)s)"
+fi
+
+# Health: zebra and bgpd (if enabled) answer, and bgpd has at least one Established session
+# (or no neighbor at all). Healthy -> record the time; that refills the retention budget.
+healthy() {
+  timeout 5 vtysh -d zebra -c "show version" >/dev/null 2>&1 || { why="zebra not answering"; return 1; }
+  [ "${bgpd:-no}" = yes ] || return 0
+  local s
+  s=$(timeout 5 vtysh -d bgpd -c "show bgp vrf all summary json" 2>/dev/null | tr -d ' \t\n') || { why="bgpd not answering"; return 1; }
+  case "$s" in *'"state":"Established"'*) return 0;; esac
+  # no neighbor configured at all is fine; neighbors but none Established is not
+  case "$s" in *'"peers":{"'*) why="no Established BGP session"; return 1;; esac
+  return 0
+}
+
+wd_pid=""
+stop_all() {
+  local sig=$1
+  log "got $sig: stopping"
+  [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
+  kill -TERM "$wf_pid" 2>/dev/null; wait "$wf_pid" 2>/dev/null
+  # bgpd first: watchfrr.sh's all_stop stops every daemon in parallel, and when bfdd wins the
+  # race the peers see BFD go down and hard-reset the sessions (Cease/BFD Down, RFC 8538 Hard
+  # Reset), which skips graceful restart on the switches: they flush this node's routes at once.
+  /usr/lib/frr/watchfrr.sh stop bgpd >/dev/null 2>&1
+  # Then SIGINT to the rest. zebra with -r leaves its routes in the kernel, so the next start
+  # (or a reboot) reconciles them; without -r zebra withdraws them on exit.
+  /usr/lib/frr/watchfrr.sh stop all >/dev/null 2>&1
+  log "stopped"
+  exit 0
+}
+trap 'stop_all TERM' TERM
+trap 'stop_all INT' INT
+
+# Retention budget K from zebra_options (-K<n>, -K <n>, --graceful_restart=<n>; bare -K = 500).
+K=$(set -- $zebra_options; while [ $# -gt 0 ]; do case "$1" in
+  -K|--graceful_restart) case "$2" in ''|*[!0-9]*) echo 500;; *) echo "$2";; esac; break;;
+  -K*) echo "${1#-K}"; break;; --graceful_restart=*) echo "${1#*=}"; break;; esac; shift; done)
+log "route-retention budget: ${K:-none (zebra_options has no -K)}"
+
+log "daemons: $(daemon_list)"
+/usr/lib/frr/watchfrr $(daemon_list) &
+wf_pid=$!
+
+# vxlan-watchdog: optional child, only with /etc/frr/vxlan-watchdog.conf setting TARGETS.
+if [ -s /etc/frr/vxlan-watchdog.conf ] && grep -q '^[[:space:]]*TARGETS=["'"'"']*[^"'"'"' ]' /etc/frr/vxlan-watchdog.conf; then
+  CONF=/etc/frr/vxlan-watchdog.conf /usr/local/sbin/vxlan-watchdog &
+  wd_pid=$!
+  log "vxlan-watchdog started (pid $wd_pid)"
+fi
+
+state=starting; wf_bad=0; since=$(uptime_s)   # since: when the current health state began
+while :; do
+  sleep "$HEALTH_INTERVAL" & wait $!
+  if ! kill -0 "$wf_pid" 2>/dev/null; then
+    wait "$wf_pid"; rc=$?
+    log "watchfrr exited ($rc); exiting so Talos restarts the service"
+    [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
+    exit 1
+  fi
+  if [ -n "$wd_pid" ] && ! kill -0 "$wd_pid" 2>/dev/null; then
+    log "vxlan-watchdog exited; restarting it"
+    CONF=/etc/frr/vxlan-watchdog.conf /usr/local/sbin/vxlan-watchdog &
+    wd_pid=$!
+  fi
+  # watchfrr itself hung: it does not answer its vty. Exit; Talos restarts everything.
+  if [ -S /var/run/frr/watchfrr.vty ] && ! timeout 5 vtysh -d watchfrr -c "show watchfrr" >/dev/null 2>&1; then
+    wf_bad=$((wf_bad+1)); log "watchfrr not answering ($wf_bad/$WATCHFRR_FAILS)"
+    if [ $wf_bad -ge $WATCHFRR_FAILS ]; then
+      log "watchfrr hung; killing it and exiting so Talos restarts the service"
+      kill -KILL "$wf_pid" 2>/dev/null; [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
+      exit 1
+    fi
+  else
+    wf_bad=0
+  fi
+  now=$(uptime_s)
+  if healthy; then
+    echo "$now" > "$LC/last_healthy.tmp" && mv "$LC/last_healthy.tmp" "$LC/last_healthy"
+    if [ "$state" != healthy ]; then log "healthy after $((now-since))s (was $state)"; since=$now; fi
+    state=healthy
+  else
+    if [ "$state" != "$why" ]; then
+      log "not healthy: $why"; [ "$state" = healthy ] && since=$now
+    fi
+    state=$why
+    # Budget spent while zebra is down (e.g. watchfrr backing off a crashing zebra): nobody
+    # would remove the stale routes. Exit; Talos restarts the service and the new zebra starts
+    # without -K, i.e. sweeps the previous run's routes at once.
+    if [ -n "$K" ] && [ "$why" = "zebra not answering" ] && [ -r "$LC/last_healthy" ] &&
+       [ $((now - $(cat "$LC/last_healthy"))) -ge "$K" ]; then
+      log "retention budget (${K}s) spent and zebra is down; exiting so a fresh zebra sweeps stale routes"
+      kill -KILL "$wf_pid" 2>/dev/null; [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
+      exit 1
+    fi
+  fi
+done

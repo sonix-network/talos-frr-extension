@@ -1,0 +1,32 @@
+#!/bin/bash
+# Runs zebra with its graceful-restart sweep time cut to what is left of the route-retention
+# budget. frrcommon.sh calls: frr-zebra-wrap /usr/lib/frr/zebra -d ... -K <K> ...
+# Budget = K - (now - last time FRR was healthy), at least 0. Without a recorded healthy time
+# (first start after boot) the full K applies. Without -K in zebra_options nothing changes.
+#
+# zebra's -K takes an OPTIONAL argument: "-K 120" (with a space) is read as -K without a value,
+# i.e. the 500 s default, and the 120 is dropped. So the budget is passed as -K<n>, and with
+# a budget of 0 -K is left out, which makes zebra sweep the old routes at once.
+LC=${FRR_LIFECYCLE_DIR:-/var/run/frr/lifecycle}
+now=$(cut -d. -f1 /proc/uptime)
+isnum() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
+args=() k=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -K|--graceful_restart)
+      if isnum "$2"; then k=$2; shift 2; else k=500; shift; fi; continue;;
+    -K*) k=${1#-K}; shift; continue;;
+    --graceful_restart=*) k=${1#*=}; shift; continue;;
+  esac
+  args+=("$1"); shift
+done
+if [ -z "$k" ]; then exec "${args[@]}"; fi
+budget=$k
+if [ -r "$LC/last_healthy" ]; then
+  lh=$(cat "$LC/last_healthy")
+  budget=$(( k - (now - lh) )); [ $budget -lt 0 ] && budget=0
+fi
+echo "frr-zebra-wrap: $(date -u +%FT%TZ) zebra sweep after ${budget}s (configured $k, last healthy ${lh:-never} s, now $now s)" >&2
+echo "$now $budget" >> "$LC/zebra-starts"
+tail -n 50 "$LC/zebra-starts" > "$LC/zebra-starts.tmp" && mv "$LC/zebra-starts.tmp" "$LC/zebra-starts"
+if [ "$budget" -gt 0 ]; then exec "${args[@]}" "-K$budget"; else exec "${args[@]}"; fi

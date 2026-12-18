@@ -60,6 +60,16 @@ reachable only through routes this node learns from BGP cannot send End-of-RIB
 until those routes are installed, so without a short deferral time a restart
 waits for the whole deferral timer (120 s by default).
 
+Two FRR behaviours make this worse:
+
+- When the EVPN address family lives in a non-default VRF, bgpd defers IPv4/IPv6
+  unicast selection in that VRF until EVPN graceful restart has completed there.
+  If the EVPN route reflectors are reached through that same VRF, the wait is
+  circular. Configure `neighbor <RR> graceful-restart-disable` towards those
+  route reflectors in that instance.
+- A configured direct peer that never comes up holds selection for the whole
+  deferral timer, which `select-defer-time` bounds (30 s works well).
+
 ### Host settings FRR needs from the machine config
 
 - No other BGP speaker on the host (Talos `BGPInstanceConfig`): it holds TCP 179 and the BFD ports.
